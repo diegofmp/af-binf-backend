@@ -6,8 +6,8 @@ on:
     tags: ["v*"]
 
 env:
-  REGISTRY: harbor.prod.binf1.boku.ac.at
-  IMAGE: harbor.prod.binf1.boku.ac.at/alphafold/af-binf-backend
+  REGISTRY: harbor.binf.boku.ac.at
+  IMAGE: harbor.binf.boku.ac.at/alphafold/af-binf-backend
 
 jobs:
   build:
