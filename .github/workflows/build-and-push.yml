@@ -2,7 +2,7 @@ name: build-and-push
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ["v*"]
 
 env:
@@ -28,4 +28,4 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.ref_name == 'dev' && 'dev' || 'latest' }}
