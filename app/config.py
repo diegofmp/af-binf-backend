@@ -97,9 +97,25 @@ class Settings(BaseSettings):
     # without bound while the HPC is down. 0 disables the cap.
     hpc_queue_max_depth: int = Field(default=200, ge=0)
 
+    # Job status from the HPC (see app.dispatcher.refresh_statuses). The
+    # dispatcher runs `<python> <script> <job_id> ...` over the same SSH
+    # connection it dispatches with, for every job that's submitted, pending
+    # or running. The script prints their SLURM state as JSON. One per
+    # pipeline version, like the dispatch scripts; a version with no such
+    # jobs isn't asked about.
+    hpc_status_script_af2: str = "/opt/af-binf/get_status_af2.py"
+    hpc_status_script_af3: str = "/opt/af-binf/get_status_af3.py"
+    hpc_status_python: str = "python3"
+    # How often to ask. The HPC side refreshes its own status table from
+    # sacct every 5 minutes, so asking more often gains nothing.
+    hpc_status_poll_interval_seconds: float = Field(default=300.0, gt=0)
+    # Most job IDs per call. Must not exceed `max_ids` in the script's
+    # get_status.ini, or the script refuses the whole call.
+    hpc_status_max_ids_per_call: int = Field(default=500, ge=1)
+
     # Per-user submission quota: at most `job_quota_max_submissions` jobs
-    # (queued, dispatching or submitted) in any rolling `job_quota_window_hours`
-    # window. Failed dispatches don't count. 0 disables the limit.
+    # (any status but failed) in any rolling `job_quota_window_hours` window.
+    # Failed jobs don't count. 0 disables the limit.
     job_quota_max_submissions: int = Field(default=5, ge=0)
     job_quota_window_hours: int = Field(default=24, ge=1)
 

@@ -1,4 +1,5 @@
 import io
+import json
 import uuid
 
 import paramiko
@@ -7,7 +8,7 @@ from pydantic import ValidationError
 
 import app.hpc as hpc_module
 from app.config import Settings, get_settings
-from app.hpc import DispatchScriptError, HPCConnection, HPCUnavailableError
+from app.hpc import DispatchScriptError, HPCConnection, HPCUnavailableError, StatusScriptError
 from app.models.job import Job, JobVersion
 
 
@@ -146,6 +147,49 @@ def test_connect_failure_raises_unavailable(monkeypatch):
 
     with pytest.raises(HPCUnavailableError, match="connection refused"):
         HPCConnection().dispatch(_job())
+
+
+def _status_conn(monkeypatch, channel: _FakeChannel) -> HPCConnection:
+    monkeypatch.setattr(HPCConnection, "_connect", lambda self: _FakeSSHClient([channel]))
+    return HPCConnection()
+
+
+def test_get_status_runs_script_and_parses_json(monkeypatch):
+    out = json.dumps(
+        [
+            {"submission_id": "a", "status": "running", "error": None, "updated_at": None},
+            {"submission_id": "b", "status": "not_found", "error": None, "updated_at": None},
+        ]
+    ).encode()
+    channel = _FakeChannel(0, out)
+
+    result = _status_conn(monkeypatch, channel).get_status(JobVersion.AF2, ["a", "b"])
+
+    assert [e["status"] for e in result] == ["running", "not_found"]
+    settings = get_settings()
+    assert channel.command == f"{settings.hpc_status_python} {settings.hpc_status_script_af2} a b"
+
+
+def test_get_status_uses_the_versions_script(monkeypatch):
+    channel = _FakeChannel(0, b"[]")
+
+    _status_conn(monkeypatch, channel).get_status(JobVersion.AF3, ["a"])
+
+    settings = get_settings()
+    assert channel.command == f"{settings.hpc_status_python} {settings.hpc_status_script_af3} a"
+
+
+def test_get_status_reports_script_error_message(monkeypatch):
+    channel = _FakeChannel(1, b'{"error": "database not found: /x.db"}\n', b"get_status: ...\n")
+
+    with pytest.raises(StatusScriptError, match=r"exit 1\): database not found: /x.db"):
+        _status_conn(monkeypatch, channel).get_status(JobVersion.AF2, ["a"])
+
+
+@pytest.mark.parametrize("out", [b"not json", b'{"error": null}', b'[{"status": "running"}]'])
+def test_get_status_rejects_unexpected_output(monkeypatch, out):
+    with pytest.raises(StatusScriptError, match="unexpected status script output"):
+        _status_conn(monkeypatch, _FakeChannel(0, out)).get_status(JobVersion.AF2, ["a"])
 
 
 def test_close_if_idle(monkeypatch):

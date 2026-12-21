@@ -6,7 +6,9 @@ process hands them to the HPC cluster (SLURM, over SSH). Backend only — a
 separate React frontend consumes this API.
 
 `POST /jobs` returns `202` with the job `queued`. The dispatcher then moves
-it to `dispatching` and on to `submitted` or `failed`; the frontend polls
+it to `dispatching` and on to `submitted` or `failed`. After that, it reads
+the job's SLURM state from the HPC every few minutes and moves it through
+`pending` → `running` → `completed` (or `failed`). The frontend polls
 `GET /jobs/{id}` (which includes `queue_position` while queued). No
 result/log fetching yet. See [docs/auth.md](docs/auth.md) for the
 session/CSRF design rationale.
@@ -130,6 +132,13 @@ See [.env.example](.env.example) for the full list with comments. Key groups:
   `HPC_DISPATCH_BACKOFF_INITIAL_SECONDS`/`_MAX_SECONDS`,
   `HPC_SSH_IDLE_CLOSE_SECONDS`, `HPC_QUEUE_MAX_DEPTH` (default 200, `0`
   disables).
+- **Job status**: the dispatcher runs `HPC_STATUS_PYTHON
+  HPC_STATUS_SCRIPT_AF2 <job_id> ...` (the HPC's `get_status.py`;
+  `HPC_STATUS_SCRIPT_AF3` for af3 jobs) every
+  `HPC_STATUS_POLL_INTERVAL_SECONDS` (default 300) for jobs that are
+  `submitted`, `pending` or `running`, at most `HPC_STATUS_MAX_IDS_PER_CALL`
+  IDs per call, and moves them to `pending`/`running`/`completed`/`failed`.
+  Skipped when `HPC_DISPATCH_MODE=fake`.
 - **Quota**: `JOB_QUOTA_MAX_SUBMISSIONS` (default 5, `0` disables) per user
   per rolling `JOB_QUOTA_WINDOW_HOURS` (default 24). Queued jobs count;
   failed dispatches don't. Over the limit, `POST /jobs` returns 429 with a

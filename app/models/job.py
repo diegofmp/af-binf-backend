@@ -27,14 +27,25 @@ class JobStatus(str, enum.Enum):
     QUEUED = "queued"
     # The dispatcher has picked it up and is running the HPC-side script.
     DISPATCHING = "dispatching"
-    # The dispatch script succeeded. What happens in SLURM afterwards isn't
-    # visible to us.
+    # The dispatch script succeeded, but the HPC hasn't reported a SLURM state
+    # for the job yet.
     SUBMITTED = "submitted"
+    # The statuses below come from the HPC's get_status script, read
+    # periodically by the dispatcher (app.dispatcher.refresh_statuses).
+    # Waiting in the SLURM queue.
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    # Either the dispatch failed, or the job failed or was cancelled on the HPC.
     FAILED = "failed"
 
 
 # Statuses of jobs still waiting for their dispatch call.
 PENDING_DISPATCH_STATUSES = (JobStatus.QUEUED, JobStatus.DISPATCHING)
+
+# Statuses of jobs on the HPC that haven't finished yet: the ones whose status
+# the dispatcher keeps asking the HPC for.
+HPC_ACTIVE_STATUSES = (JobStatus.SUBMITTED, JobStatus.PENDING, JobStatus.RUNNING)
 
 
 class Job(Base):

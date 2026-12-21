@@ -31,8 +31,8 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 logger = get_logger(__name__)
 
 # Statuses that count against the per-user quota: everything except `failed`,
-# since a failed dispatch never reached the cluster.
-_QUOTA_STATUSES = (JobStatus.QUEUED, JobStatus.DISPATCHING, JobStatus.SUBMITTED)
+# so the user can resubmit a job that failed.
+_QUOTA_STATUSES = tuple(s for s in JobStatus if s != JobStatus.FAILED)
 
 # What 503 "queue full" tells clients to wait before retrying.
 _QUEUE_FULL_RETRY_AFTER_SECONDS = 60

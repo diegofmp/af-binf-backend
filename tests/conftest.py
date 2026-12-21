@@ -58,6 +58,11 @@ class FakeHPC:
 
     Records each dispatched job id and returns fake dispatch-script stdout.
     Set `.fail_next` to an exception to raise it on the next dispatch.
+
+    For status checks, set `.hpc_statuses[str(job_id)]` to what the HPC
+    reports (missing IDs come back as "not_found"); each call's version and
+    IDs are recorded in `.status_calls`. Set `.status_fail_next` to raise on
+    the next call, or `.status_fail_versions` to always raise for a version.
     """
 
     def __init__(self) -> None:
@@ -65,6 +70,27 @@ class FakeHPC:
         self.fail_next: Exception | None = None
         self.closed = 0
         self._counter = itertools.count(1)
+        self.hpc_statuses: dict[str, dict] = {}
+        self.status_calls: list[tuple] = []
+        self.status_fail_next: Exception | None = None
+        self.status_fail_versions: set = set()
+
+    def get_status(self, version, job_ids: list[str]) -> list[dict]:
+        self.status_calls.append((version, list(job_ids)))
+        if self.status_fail_next is not None:
+            exc, self.status_fail_next = self.status_fail_next, None
+            raise exc
+        if version in self.status_fail_versions:
+            raise RuntimeError(f"status script failed for {version.value}")
+        return [
+            {
+                "submission_id": i,
+                "status": "not_found",
+                "error": None,
+                **self.hpc_statuses.get(i, {}),
+            }
+            for i in job_ids
+        ]
 
     def dispatch(self, job) -> str:
         self.calls.append(job.id)

@@ -1,3 +1,4 @@
+import json
 import shlex
 import time
 
@@ -13,6 +14,10 @@ _DISPATCH_SCRIPT_SETTING = {
     JobVersion.AF2: "hpc_dispatch_script_af2",
     JobVersion.AF3: "hpc_dispatch_script_af3",
 }
+_STATUS_SCRIPT_SETTING = {
+    JobVersion.AF2: "hpc_status_script_af2",
+    JobVersion.AF3: "hpc_status_script_af3",
+}
 
 
 class HPCUnavailableError(Exception):
@@ -25,9 +30,20 @@ class DispatchScriptError(RuntimeError):
     """The dispatch script ran and exited non-zero. Retrying won't help."""
 
 
+class StatusScriptError(RuntimeError):
+    """The status script failed or printed something that isn't the expected
+    JSON. Read-only, so it's safe to try again at the next status check.
+    """
+
+
 def dispatch_script_for(version: JobVersion) -> str:
     settings = get_settings()
     return getattr(settings, _DISPATCH_SCRIPT_SETTING[version])
+
+
+def status_script_for(version: JobVersion) -> str:
+    settings = get_settings()
+    return getattr(settings, _STATUS_SCRIPT_SETTING[version])
 
 
 def _fake_dispatch(job: Job) -> str:
@@ -133,7 +149,59 @@ class HPCConnection:
 
         script_path = dispatch_script_for(job.version)
         command = f"bash {shlex.quote(script_path)} {shlex.quote(str(job.id))}"
+        exit_code, out, err = self._exec(command)
 
+        if exit_code != 0:
+            raise DispatchScriptError(
+                f"dispatch failed (exit {exit_code}): {err.strip() or out.strip()}"
+            )
+
+        logger.info("hpc.dispatch.ok", job_id=str(job.id), script_path=script_path)
+        return out.strip()
+
+    def get_status(self, version: JobVersion, job_ids: list[str]) -> list[dict]:
+        """Run the HPC-side status script of pipeline `version` for `job_ids`
+        (all of that version): `<python> <script> <id> ...`.
+
+        Returns its JSON output: one dict per requested ID, with at least
+        `submission_id` and `status`. `status` is one of queued, running,
+        done, failed, not_found, or None while SLURM hasn't reported the job
+        yet (see get_status.ini on the HPC for the mapping).
+
+        Raises HPCUnavailableError if nothing could be sent, and
+        StatusScriptError if the script failed or its output can't be read.
+        """
+        command = " ".join(
+            shlex.quote(part)
+            for part in (get_settings().hpc_status_python, status_script_for(version), *job_ids)
+        )
+        exit_code, out, err = self._exec(command)
+
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            data = None
+        if exit_code != 0:
+            # On failure the script prints {"error": "..."}; fall back to raw output.
+            message = data.get("error") if isinstance(data, dict) else None
+            raise StatusScriptError(
+                f"status script failed (exit {exit_code}): "
+                f"{message or err.strip() or out.strip()}"
+            )
+        if not isinstance(data, list) or not all(
+            isinstance(entry, dict) and "submission_id" in entry and "status" in entry
+            for entry in data
+        ):
+            raise StatusScriptError(f"unexpected status script output: {out.strip()[:500]!r}")
+        return data
+
+    def _exec(self, command: str) -> tuple[int, str, str]:
+        """Run `command` over the shared connection: (exit code, stdout, stderr).
+
+        Raises HPCUnavailableError if the command couldn't be sent. On a
+        timeout after sending, the connection is dropped and TimeoutError
+        re-raised.
+        """
         client = self._ensure_connected()
         channel = self._open_channel(client)
         try:
@@ -150,14 +218,7 @@ class HPCConnection:
         finally:
             channel.close()
             self._last_used = time.monotonic()
-
-        if exit_code != 0:
-            raise DispatchScriptError(
-                f"dispatch failed (exit {exit_code}): {err.strip() or out.strip()}"
-            )
-
-        logger.info("hpc.dispatch.ok", job_id=str(job.id), script_path=script_path)
-        return out.strip()
+        return exit_code, out, err
 
     def close_if_idle(self, idle_seconds: float) -> None:
         """Close the connection if it hasn't been used for `idle_seconds`, so we

@@ -13,6 +13,11 @@ this process drains the queue for all users:
   - if the HPC is unreachable, jobs stay queued and the dispatcher backs off
     (doubling up to HPC_DISPATCH_BACKOFF_MAX_SECONDS) instead of failing them
 
+Every HPC_STATUS_POLL_INTERVAL_SECONDS it also asks the HPC for the SLURM
+state of the jobs that are on the cluster and not finished, and updates their
+status (refresh_statuses). That call goes through the same connection and
+pacing as dispatches, so it doesn't add a second stream of logins.
+
 Only one dispatcher may be active, or the call rate would double. A Postgres
 advisory lock enforces that: start a second copy and it waits as a standby,
 taking over if the active one dies.
@@ -22,6 +27,7 @@ import asyncio
 import contextlib
 import enum
 import signal
+import time
 from datetime import UTC, datetime
 
 from sqlalchemy import select, text, update
@@ -40,7 +46,7 @@ from app.db import engine as app_engine
 from app.dispatch_queue import queue_order
 from app.hpc import HPCConnection, HPCUnavailableError
 from app.logging import configure_logging, get_logger
-from app.models.job import Job, JobStatus
+from app.models.job import HPC_ACTIVE_STATUSES, Job, JobStatus, JobVersion
 
 logger = get_logger(__name__)
 
@@ -118,6 +124,93 @@ async def dispatch_next(session_factory: async_sessionmaker, hpc: HPCConnection)
         await db.commit()
         log.info("dispatcher.dispatch.ok")
         return Outcome.SUBMITTED
+
+
+# Status names the HPC's get_status script sends (after its own status_map)
+# -> our status. Anything else (None, "not_found", or a name we don't know)
+# leaves the job as it is.
+_HPC_STATUS_MAP = {
+    "queued": JobStatus.PENDING,
+    "running": JobStatus.RUNNING,
+    "done": JobStatus.COMPLETED,
+    "failed": JobStatus.FAILED,
+}
+# Sent by the script for IDs it has no row for (not parsed on the HPC yet), and
+# None while sacct hasn't listed the job. Both are normal right after dispatch.
+_HPC_STATUS_UNKNOWN = (None, "not_found")
+
+
+async def refresh_statuses(session_factory: async_sessionmaker, hpc: HPCConnection) -> int:
+    """Ask the HPC for the status of every submitted, pending or running job,
+    and record any change. Returns the number of HPC calls made (0 if there
+    was nothing to ask about).
+
+    Each pipeline version has its own status script (HPC_STATUS_SCRIPT_AF2/
+    _AF3), so jobs are asked about per version, in batches of
+    HPC_STATUS_MAX_IDS_PER_CALL, one call per batch. No DB transaction is open
+    during an SSH call. If a version's script fails, that's logged and the
+    other versions are still asked. Only HPCUnavailableError is raised, since
+    the other versions would fail the same way; batches already applied stay
+    applied.
+    """
+    settings = get_settings()
+    async with session_factory() as db:
+        rows = (
+            await db.execute(
+                select(Job.id, Job.version)
+                .where(Job.status.in_(HPC_ACTIVE_STATUSES))
+                .order_by(Job.created_at, Job.id)
+            )
+        ).all()
+    ids_by_version: dict[JobVersion, list] = {}
+    for job_id, version in rows:
+        ids_by_version.setdefault(version, []).append(job_id)
+
+    batch_size = settings.hpc_status_max_ids_per_call
+    calls = 0
+    for version, job_ids in ids_by_version.items():
+        try:
+            for start in range(0, len(job_ids), batch_size):
+                batch = job_ids[start : start + batch_size]
+                calls += 1
+                entries = await asyncio.to_thread(
+                    hpc.get_status, version, [str(job_id) for job_id in batch]
+                )
+                await _apply_statuses(session_factory, batch, entries)
+        except HPCUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the next version's script may still work
+            logger.error("dispatcher.status.failed", version=version.value, error=str(exc))
+    return calls
+
+
+async def _apply_statuses(
+    session_factory: async_sessionmaker, job_ids: list, entries: list[dict]
+) -> None:
+    by_id = {str(entry["submission_id"]): entry for entry in entries}
+    async with session_factory() as db:
+        jobs = (
+            await db.execute(
+                select(Job).where(Job.id.in_(job_ids), Job.status.in_(HPC_ACTIVE_STATUSES))
+            )
+        ).scalars()
+        for job in jobs:
+            entry = by_id.get(str(job.id))
+            hpc_status = entry.get("status") if entry else None
+            if hpc_status in _HPC_STATUS_UNKNOWN:
+                continue
+            log = logger.bind(job_id=str(job.id), user_id=str(job.user_id))
+            new_status = _HPC_STATUS_MAP.get(hpc_status)
+            if new_status is None:
+                log.warning("dispatcher.status.unknown", hpc_status=hpc_status)
+                continue
+            if new_status == job.status:
+                continue
+            if new_status == JobStatus.FAILED:
+                job.error_message = entry.get("error") or "the job failed on the HPC"
+            log.info("dispatcher.status.changed", old=job.status.value, new=new_status.value)
+            job.status = new_status
+        await db.commit()
 
 
 async def recover_interrupted(session_factory: async_sessionmaker) -> int:
@@ -230,6 +323,7 @@ async def run(
     """
     is_leader = False
     backoff: float | None = None
+    next_status_check = 0.0  # time.monotonic() value; 0 = check right away
     try:
         while not stop.is_set():
             settings = get_settings()
@@ -246,6 +340,24 @@ async def run(
                 is_leader = True
                 logger.info("dispatcher.leader.acquired")
                 await recover_interrupted(session_factory)
+                next_status_check = 0.0
+
+            # Status check, between two dispatches. In fake mode there's no
+            # cluster to ask, so fake-dispatched jobs stay `submitted`.
+            if settings.hpc_dispatch_mode != "fake" and time.monotonic() >= next_status_check:
+                next_status_check = time.monotonic() + settings.hpc_status_poll_interval_seconds
+                try:
+                    calls = await refresh_statuses(session_factory, hpc)
+                except HPCUnavailableError as exc:
+                    logger.warning("dispatcher.status.hpc_unavailable", error=str(exc))
+                    calls = 1
+                except Exception as exc:  # retried at the next check
+                    logger.exception("dispatcher.status.failed", error=str(exc))
+                    calls = 1
+                if calls:
+                    # Paced like a dispatch: it's a call to the same HPC account.
+                    await _sleep(stop, settings.hpc_dispatch_min_interval_seconds)
+                    continue
 
             try:
                 outcome = await dispatch_next(session_factory, hpc)
