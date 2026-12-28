@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, Enum, ForeignKey, String, Text, Uuid, func
+from sqlalchemy import JSON, BigInteger, DateTime, Enum, ForeignKey, String, Text, Uuid, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -38,6 +38,28 @@ class JobStatus(str, enum.Enum):
     COMPLETED = "completed"
     # Either the dispatch failed, or the job failed or was cancelled on the HPC.
     FAILED = "failed"
+
+
+class ResultsStatus(str, enum.Enum):
+    """Where a completed job's results archive is (see app.results). The job
+    itself stays `completed` throughout.
+    """
+
+    # Not staged: never asked for, or the staged copy expired and was deleted.
+    NONE = "none"
+    # The user asked for it; waiting for the dispatcher to run the HPC-side
+    # export script.
+    REQUESTED = "requested"
+    # The export script handed the upload to the HPC; waiting for its callback.
+    EXPORTING = "exporting"
+    # In the bucket and downloadable until `results_expires_at`.
+    READY = "ready"
+    # The export failed or timed out; the user can ask again.
+    FAILED = "failed"
+
+
+# Results states that take up one of the user's staging slots.
+RESULTS_ACTIVE_STATUSES = (ResultsStatus.REQUESTED, ResultsStatus.EXPORTING, ResultsStatus.READY)
 
 
 # Statuses of jobs still waiting for their dispatch call.
@@ -102,6 +124,44 @@ class Job(Base):
     hpc_job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Results staging (app.results). Only meaningful once the job is completed.
+    results_status: Mapped[ResultsStatus] = mapped_column(
+        Enum(
+            ResultsStatus,
+            name="results_status",
+            native_enum=False,
+            length=16,
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
+        nullable=False,
+        default=ResultsStatus.NONE,
+        server_default=ResultsStatus.NONE.value,
+        index=True,
+    )
+    results_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # When the dispatcher last ran the export script for this request.
+    results_export_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    results_ready_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    results_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Key in S3_RESULTS_BUCKET, always `AF<version>/<job_id>/<filename>`.
+    results_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Read from S3 (HEAD), not taken from the HPC's word.
+    results_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    results_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The S3 multipart upload the HPC is sending parts to through
+    # /api/hpc/jobs/{id}/results/uploads/..., and the key it will complete as.
+    # At most one per job: starting a new one aborts the old one.
+    results_upload_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    results_upload_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -110,3 +170,15 @@ class Job(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="jobs")
+
+    @property
+    def results(self) -> dict[str, Any]:
+        """The results_* columns, shaped for app.schemas.job.JobResults."""
+        return {
+            "status": self.results_status or ResultsStatus.NONE,
+            "requested_at": self.results_requested_at,
+            "ready_at": self.results_ready_at,
+            "expires_at": self.results_expires_at,
+            "size_bytes": self.results_size_bytes,
+            "error": self.results_error,
+        }

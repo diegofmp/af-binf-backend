@@ -2,6 +2,8 @@ from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.files import router as files_router
+from app.api.hpc import router as hpc_router
 from app.api.jobs import router as jobs_router
 from app.auth.csrf import CSRFMiddleware
 from app.config import get_settings
@@ -30,6 +32,8 @@ app.add_middleware(CSRFMiddleware)
 
 app.include_router(auth_router, prefix="/api")
 app.include_router(jobs_router, prefix="/api")
+app.include_router(hpc_router, prefix="/api")
+app.include_router(files_router, prefix="/api")
 
 
 @app.get("/healthz", tags=["meta"])

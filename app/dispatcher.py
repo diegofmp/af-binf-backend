@@ -18,6 +18,11 @@ state of the jobs that are on the cluster and not finished, and updates their
 status (refresh_statuses). That call goes through the same connection and
 pacing as dispatches, so it doesn't add a second stream of logins.
 
+It also runs the HPC-side export script for results the users asked to
+download (export_next, see app.results), taking turns with dispatches so
+neither can starve the other, and periodically deletes expired staged
+results (app.results.sweep, no HPC call).
+
 Only one dispatcher may be active, or the call rate would double. A Postgres
 advisory lock enforces that: start a second copy and it waits as a standby,
 taking over if the active one dies.
@@ -40,13 +45,14 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from app import results
 from app.config import get_settings
 from app.db import AsyncSessionLocal
 from app.db import engine as app_engine
 from app.dispatch_queue import queue_order
 from app.hpc import HPCConnection, HPCUnavailableError
 from app.logging import configure_logging, get_logger
-from app.models.job import HPC_ACTIVE_STATUSES, Job, JobStatus, JobVersion
+from app.models.job import HPC_ACTIVE_STATUSES, Job, JobStatus, JobVersion, ResultsStatus
 
 logger = get_logger(__name__)
 
@@ -60,10 +66,12 @@ _DB_ERRORS = (SQLAlchemyError, OSError)
 
 
 class Outcome(enum.Enum):
-    IDLE = "idle"  # nothing queued
-    SUBMITTED = "submitted"
+    """Result of one dispatch_next or export_next call."""
+
+    IDLE = "idle"  # nothing waiting
+    SUBMITTED = "submitted"  # the HPC-side script succeeded
     FAILED = "failed"
-    HPC_UNAVAILABLE = "hpc_unavailable"  # job put back in the queue
+    HPC_UNAVAILABLE = "hpc_unavailable"  # nothing sent; still waiting
 
 
 async def _claim_next(db) -> Job | None:
@@ -124,6 +132,72 @@ async def dispatch_next(session_factory: async_sessionmaker, hpc: HPCConnection)
         await db.commit()
         log.info("dispatcher.dispatch.ok")
         return Outcome.SUBMITTED
+
+
+async def export_next(session_factory: async_sessionmaker, hpc: HPCConnection) -> Outcome:
+    """Run the HPC-side export script for the oldest results request, if any.
+
+    Unlike a dispatch, an export can safely run twice (it re-uploads the same
+    key), so the request stays `requested` while the script runs: if this
+    process dies mid-call, the next active dispatcher just tries it again.
+    Only once the script has handed the upload off does it become
+    `exporting`. Returns SUBMITTED when the script succeeded.
+    """
+    settings = get_settings()
+    if not settings.results_enabled:
+        return Outcome.IDLE
+    async with session_factory() as db:
+        job = (
+            await db.execute(
+                select(Job)
+                .where(Job.results_status == ResultsStatus.REQUESTED)
+                .order_by(Job.results_requested_at, Job.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            await db.rollback()
+            return Outcome.IDLE
+        job.results_export_started_at = datetime.now(UTC)
+        await db.commit()
+        log = logger.bind(job_id=str(job.id), user_id=str(job.user_id))
+        log.info("dispatcher.export.start")
+
+        try:
+            await asyncio.to_thread(hpc.export_results, job)
+        except HPCUnavailableError as exc:
+            # Nothing was sent; it's still `requested` and goes again next time.
+            log.warning("dispatcher.export.hpc_unavailable", error=str(exc))
+            return Outcome.HPC_UNAVAILABLE
+        except Exception as exc:  # noqa: BLE001 - the script failed, or the outcome is unknown
+            # Failing (rather than retrying) bounds the attempts; the user can
+            # ask again. If the export did start after all, its /ready
+            # callback is still accepted.
+            await db.execute(
+                update(Job)
+                .where(Job.id == job.id, Job.results_status == ResultsStatus.REQUESTED)
+                .values(
+                    results_status=ResultsStatus.FAILED,
+                    results_error=str(exc) or type(exc).__name__,
+                )
+            )
+            await db.commit()
+            log.error("dispatcher.export.failed", error=str(exc))
+            return Outcome.FAILED
+
+        # Conditional: the HPC may already have reported back (small output).
+        await db.execute(
+            update(Job)
+            .where(Job.id == job.id, Job.results_status == ResultsStatus.REQUESTED)
+            .values(results_status=ResultsStatus.EXPORTING)
+        )
+        await db.commit()
+        log.info("dispatcher.export.ok")
+
+    if settings.hpc_dispatch_mode == "fake":
+        await results.stage_fake(session_factory, job)
+    return Outcome.SUBMITTED
 
 
 # Status names the HPC's get_status script sends (after its own status_map)
@@ -324,6 +398,9 @@ async def run(
     is_leader = False
     backoff: float | None = None
     next_status_check = 0.0  # time.monotonic() value; 0 = check right away
+    next_sweep = 0.0
+    # Results exports go first: a user is waiting on the page for them.
+    prefer_export = True
     try:
         while not stop.is_set():
             settings = get_settings()
@@ -359,8 +436,25 @@ async def run(
                     await _sleep(stop, settings.hpc_dispatch_min_interval_seconds)
                     continue
 
+            # Results sweep: deletes expired archives, no HPC call, so no pacing.
+            if settings.results_enabled and time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + settings.results_sweep_interval_seconds
+                try:
+                    expired, timed_out = await results.sweep(session_factory)
+                    if expired or timed_out:
+                        logger.info("dispatcher.sweep", expired=expired, timed_out=timed_out)
+                except Exception as exc:  # retried at the next sweep
+                    logger.exception("dispatcher.sweep.failed", error=str(exc))
+
+            # Exports and dispatches take turns: after one kind, the other
+            # goes first, falling back to the first if there's none waiting.
+            steps = (export_next, dispatch_next) if prefer_export else (dispatch_next, export_next)
             try:
-                outcome = await dispatch_next(session_factory, hpc)
+                for step in steps:
+                    outcome = await step(session_factory, hpc)
+                    if outcome is not Outcome.IDLE:
+                        prefer_export = step is dispatch_next
+                        break
             except Exception as exc:  # e.g. the database is down
                 logger.exception("dispatcher.iteration_failed", error=str(exc))
                 await _sleep(stop, settings.hpc_dispatch_poll_interval_seconds)

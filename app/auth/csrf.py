@@ -11,6 +11,9 @@ _SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
 # carry a CSRF token yet (login/callback are top-level browser navigations
 # from the IdP, not fetch() calls the frontend controls).
 _EXEMPT_PATHS = {"/auth/login/sso", "/auth/callback"}
+# HPC callbacks (app.api.hpc): authenticated with a bearer API key, never a
+# cookie, so there's no ambient credential for a cross-site request to ride on.
+_EXEMPT_PREFIXES = ("/api/hpc/",)
 
 
 class CSRFMiddleware(BaseHTTPMiddleware):
@@ -29,7 +32,12 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         settings = get_settings()
         cookie_token = request.cookies.get(settings.csrf_cookie_name)
 
-        if request.method not in _SAFE_METHODS and request.url.path not in _EXEMPT_PATHS:
+        path = request.url.path
+        if (
+            request.method not in _SAFE_METHODS
+            and path not in _EXEMPT_PATHS
+            and not path.startswith(_EXEMPT_PREFIXES)
+        ):
             header_token = request.headers.get(settings.csrf_header_name)
             if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
                 return JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})

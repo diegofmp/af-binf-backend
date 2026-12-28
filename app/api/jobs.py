@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import uuid
@@ -8,13 +9,14 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import results, storage
 from app.auth.pull_token import get_job_by_pull_api_key
 from app.auth.session import get_current_user
 from app.config import get_settings
 from app.db import get_db
 from app.dispatch_queue import pending_dispatch_count, queue_position
 from app.logging import get_logger
-from app.models.job import Job, JobStatus
+from app.models.job import RESULTS_ACTIVE_STATUSES, Job, JobStatus, ResultsStatus
 from app.models.user import User
 from app.schemas.af2 import AF2Input
 from app.schemas.af3 import AF3Input
@@ -24,6 +26,8 @@ from app.schemas.job import (
     JobListResponse,
     JobQuotaResponse,
     JobRead,
+    JobResults,
+    JobResultsDownload,
     JobValidateResponse,
 )
 
@@ -266,6 +270,17 @@ async def download_job_input(job: Job = Depends(get_job_by_pull_api_key)) -> Res
     )
 
 
+async def _own_job(db: AsyncSession, job_id: uuid.UUID, user: User) -> Job:
+    """The user's job, or 404 (not 403) when it belongs to someone else, so a
+    user can't tell "not mine" from "doesn't exist" by probing IDs.
+    """
+    result = await db.execute(select(Job).where(Job.id == job_id, Job.user_id == user.id))
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
+    return job
+
+
 @router.get("/{job_id}", response_model=JobRead)
 async def get_job(
     job_id: uuid.UUID,
@@ -273,13 +288,135 @@ async def get_job(
     db: AsyncSession = Depends(get_db),
 ) -> JobRead:
     """Get a single job scoped to the current user. Poll this after POST /jobs
-    to follow the job from `queued` to `submitted` or `failed`.
-
-    Returns 404 (not 403) when the job exists but belongs to someone else, so a user can't
-    distinguish "not mine" from "doesn't exist" by probing IDs.
+    to follow the job from `queued` to `submitted` or `failed`, and after
+    POST /jobs/{id}/results to follow `results.status` to `ready`.
     """
-    result = await db.execute(select(Job).where(Job.id == job_id, Job.user_id == current_user.id))
-    job = result.scalar_one_or_none()
-    if job is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
-    return await _job_read(db, job)
+    return await _job_read(db, await _own_job(db, job_id, current_user))
+
+
+def _require_results_enabled() -> None:
+    if not get_settings().results_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="results download is not configured on this server",
+        )
+
+
+async def _enforce_staging_limit(db: AsyncSession, user: User) -> None:
+    """Reject with 429 if `user` already has the max number of archives
+    requested, uploading or staged. Locks the user's row first, like the
+    submission quota, so two concurrent requests can't both slip under it.
+    """
+    limit = get_settings().results_max_staged_per_user
+    if limit == 0:
+        return
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    active = await db.scalar(
+        select(func.count()).where(
+            Job.user_id == user.id, Job.results_status.in_(RESULTS_ACTIVE_STATUSES)
+        )
+    )
+    if active < limit:
+        return
+    logger.info("jobs.results.limit_reached", user_id=str(user.id), active=active, limit=limit)
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=(
+            f"at most {limit} results can be prepared or downloadable at once; "
+            "wait for one to expire"
+        ),
+    )
+
+
+@router.post(
+    "/{job_id}/results", response_model=JobResults, status_code=status.HTTP_202_ACCEPTED
+)
+async def request_results(
+    job_id: uuid.UUID,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JobResults:
+    """Ask for a completed job's results to be staged for download.
+
+    Returns 202 with `status: requested`; nothing is sent to the HPC during
+    the request. The dispatcher later runs the HPC-side export script, and
+    the HPC reports back once the archive is uploaded. Poll GET /jobs/{id}
+    until `results.status` is `ready` (or `failed`), then call
+    GET /jobs/{id}/results/download.
+
+    If the results are already requested, being exported or ready, nothing
+    changes and the current state comes back with 200. 409 if the job isn't
+    completed; 429 if the user already has RESULTS_MAX_STAGED_PER_USER
+    archives in progress or staged.
+    """
+    _require_results_enabled()
+    job = await _own_job(db, job_id, current_user)
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="results are only available once the job is completed",
+        )
+    if job.results_status in RESULTS_ACTIVE_STATUSES:
+        response.status_code = status.HTTP_200_OK
+        return JobResults.model_validate(job.results)
+
+    await _enforce_staging_limit(db, current_user)
+    results.clear(job, ResultsStatus.REQUESTED)
+    job.results_requested_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(job)
+    logger.info("jobs.results.requested", job_id=str(job.id), user_id=str(current_user.id))
+    return JobResults.model_validate(job.results)
+
+
+@router.get("/{job_id}/results/download", response_model=JobResultsDownload)
+async def download_results(
+    job_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JobResultsDownload:
+    """A short-lived link that downloads the staged archive, streamed
+    through this API (GET /results/{token}/{filename}, see app.api.files).
+    It needs no session, so the browser can just navigate to it, and it
+    can be used with `wget`/`curl` too.
+
+    Ask for a new one on every download click: it's valid for
+    RESULTS_DOWNLOAD_URL_TTL_SECONDS at most, and never past the archive's
+    own expiry. 409 if the results aren't `ready` (or are gone, in which
+    case `results.status` goes back to `none` and they can be requested
+    again).
+    """
+    _require_results_enabled()
+    settings = get_settings()
+    job = await _own_job(db, job_id, current_user)
+    now = datetime.now(UTC)
+    expires_at = results.aware(job.results_expires_at)
+    if job.results_status != ResultsStatus.READY or expires_at is None or expires_at <= now:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"results are not ready to download (status: {job.results_status.value})",
+        )
+
+    size = await asyncio.to_thread(storage.get_storage().head_size, job.results_object_key)
+    if size is None:
+        # Deleted behind our back (e.g. the bucket's lifecycle rule).
+        results.clear(job)
+        await db.commit()
+        logger.warning("jobs.results.object_missing", job_id=str(job.id))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="the results are no longer staged; request them again",
+        )
+
+    # Never past the archive's own expiry.
+    url_expires_at = min(
+        now + timedelta(seconds=settings.results_download_url_ttl_seconds), expires_at
+    )
+    logger.info("jobs.results.download_url", job_id=str(job.id), user_id=str(current_user.id))
+    return JobResultsDownload(
+        url=results.download_url(job, url_expires_at),
+        url_expires_at=url_expires_at,
+        filename=results.download_filename(job),
+        size_bytes=size,
+    )

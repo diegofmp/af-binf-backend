@@ -243,8 +243,16 @@ async def test_list_jobs_returns_only_current_users_jobs_newest_first(authed_cli
     assert body["page_size"] == 20
     names_by_id = {item["id"] for item in body["items"]}
     assert len(names_by_id) == 2
-    assert set(body["items"][0].keys()) == {"id", "sample_id", "status", "created_at", "updated_at"}
+    assert set(body["items"][0].keys()) == {
+        "id",
+        "sample_id",
+        "status",
+        "results_status",
+        "created_at",
+        "updated_at",
+    }
     assert body["items"][0]["sample_id"] == "my_sample"
+    assert body["items"][0]["results_status"] == "none"
     # newest first
     assert body["items"][0]["created_at"] >= body["items"][1]["created_at"]
 

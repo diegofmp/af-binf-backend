@@ -9,9 +9,14 @@ separate React frontend consumes this API.
 it to `dispatching` and on to `submitted` or `failed`. After that, it reads
 the job's SLURM state from the HPC every few minutes and moves it through
 `pending` → `running` → `completed` (or `failed`). The frontend polls
-`GET /jobs/{id}` (which includes `queue_position` while queued). No
-result/log fetching yet. See [docs/auth.md](docs/auth.md) for the
-session/CSRF design rationale.
+`GET /jobs/{id}` (which includes `queue_position` while queued). See
+[docs/auth.md](docs/auth.md) for the session/CSRF design rationale.
+
+Once a job is `completed`, the user can ask for its results
+(`POST /jobs/{id}/results`): the HPC uploads an archive, in parts, through
+this API into an S3 bucket (SeaweedFS) that only the backend reaches. It stays
+there for a limited time, and the user downloads it through this API with a
+short-lived link. See [docs/results-staging.md](docs/results-staging.md).
 
 ### Why a dispatch queue
 
@@ -42,7 +47,8 @@ for everyone:
 ## Stack
 
 FastAPI + Pydantic v2, PostgreSQL (async SQLAlchemy 2.0 + Alembic), Redis
-(sessions), Paramiko (SSH to HPC), Authlib (OIDC), structlog.
+(sessions), Paramiko (SSH to HPC), boto3 (S3 / SeaweedFS), Authlib (OIDC),
+structlog.
 
 ## Project layout
 
@@ -51,7 +57,8 @@ app/
   main.py, config.py, db.py, logging.py
   models/       SQLAlchemy models (User, Job)
   schemas/      Pydantic schemas (AF2Input, AF3Input, job/auth request-response)
-  api/          auth.py, jobs.py route handlers
+  api/          auth.py, jobs.py route handlers; hpc.py (HPC callbacks and
+                results upload), files.py (results download links)
   auth/         oidc.py, session.py (get_current_user), csrf.py,
                 pull_token.py (HPC-side auth for GET /jobs/{id}/input.json)
   hpc.py        SSH dispatch only - runs the HPC-side script as
@@ -59,9 +66,11 @@ app/
                 and owns sbatch generation/submission (see Notes/TODOs below)
   dispatch_queue.py  fair ordering of queued jobs (shared by API + dispatcher)
   dispatcher.py      the dispatcher process: `python -m app.dispatcher`
+  results.py    results staging states, expiry sweep (docs/results-staging.md)
+  storage.py    S3 (SeaweedFS) access: multipart upload, streaming in and out
 alembic/        migrations
 tests/
-docs/auth.md
+docs/auth.md, docs/results-staging.md, docs/hpc/ (reference HPC script)
 ```
 
 ## Local setup

@@ -18,6 +18,16 @@ os.environ["HPC_DISPATCH_MODE"] = "ssh"
 os.environ["JOB_QUOTA_MAX_SUBMISSIONS"] = "5"
 os.environ["JOB_QUOTA_WINDOW_HOURS"] = "24"
 os.environ["HPC_QUEUE_MAX_DEPTH"] = "200"
+# Results staging on, against the in-memory FakeStorage below (the endpoint
+# is never reached).
+os.environ["S3_ENDPOINT_URL"] = "http://seaweedfs.internal:8333"
+os.environ["BACKEND_PUBLIC_BASE_URL"] = "https://af.example.com"
+os.environ["RESULTS_DOWNLOAD_BASE_URL"] = ""
+os.environ["S3_ACCESS_KEY_ID"] = "test-access-key"
+os.environ["S3_SECRET_ACCESS_KEY"] = "test-secret-key"
+os.environ["S3_RESULTS_BUCKET"] = "af-results"
+os.environ["RESULTS_MAX_STAGED_PER_USER"] = "2"
+os.environ["RESULTS_STAGING_TTL_HOURS"] = "48"
 
 import pytest
 import pytest_asyncio
@@ -74,6 +84,10 @@ class FakeHPC:
         self.status_calls: list[tuple] = []
         self.status_fail_next: Exception | None = None
         self.status_fail_versions: set = set()
+        self.export_calls: list[tuple] = []
+        self.export_fail_next: Exception | None = None
+        # Every dispatch/export call in order, as ("dispatch" | "export", job_id).
+        self.sequence: list[tuple[str, uuid.UUID]] = []
 
     def get_status(self, version, job_ids: list[str]) -> list[dict]:
         self.status_calls.append((version, list(job_ids)))
@@ -94,10 +108,19 @@ class FakeHPC:
 
     def dispatch(self, job) -> str:
         self.calls.append(job.id)
+        self.sequence.append(("dispatch", job.id))
         if self.fail_next is not None:
             exc, self.fail_next = self.fail_next, None
             raise exc
         return f"dispatched fake-{next(self._counter)}"
+
+    def export_results(self, job) -> str:
+        self.export_calls.append(job.id)
+        self.sequence.append(("export", job.id))
+        if self.export_fail_next is not None:
+            exc, self.export_fail_next = self.export_fail_next, None
+            raise exc
+        return "transfer job 123"
 
     def close_if_idle(self, idle_seconds: float) -> None:
         pass
@@ -109,6 +132,98 @@ class FakeHPC:
 @pytest.fixture
 def fake_hpc() -> FakeHPC:
     return FakeHPC()
+
+
+class FakeStorage:
+    """In-memory stand-in for app.storage.ResultsStorage: `.objects` maps key
+    to bytes, `.uploads` maps upload id to (key, {part number: bytes}).
+    """
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.uploads: dict[str, tuple[str, dict[int, bytes]]] = {}
+        self.deleted: list[str] = []
+        self.aborted: list[str] = []
+        self.fail_delete: Exception | None = None
+        self.open_streams = 0
+        self._ids = itertools.count(1)
+
+    def head_size(self, key: str) -> int | None:
+        data = self.objects.get(key)
+        return None if data is None else len(data)
+
+    def delete(self, key: str) -> None:
+        if self.fail_delete is not None:
+            raise self.fail_delete
+        self.deleted.append(key)
+        self.objects.pop(key, None)
+
+    def create_upload(self, key: str) -> str:
+        upload_id = f"upload-{next(self._ids)}"
+        self.uploads[upload_id] = (key, {})
+        return upload_id
+
+    def complete_upload(self, key: str, upload_id: str, expected_parts: int) -> None:
+        from app.storage import StorageError, UploadNotFound
+
+        if upload_id not in self.uploads:
+            raise UploadNotFound(upload_id)
+        upload_key, parts = self.uploads[upload_id]
+        if len(parts) != expected_parts:
+            raise StorageError(
+                f"{len(parts)} parts were received, but the upload has {expected_parts}"
+            )
+        self.objects[upload_key] = b"".join(parts[n] for n in sorted(parts))
+        del self.uploads[upload_id]
+
+    def abort_upload(self, key: str, upload_id: str) -> None:
+        self.aborted.append(upload_id)
+        self.uploads.pop(upload_id, None)
+
+    def put_bytes(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+
+    async def upload_part(self, key, upload_id, part_number, body, length) -> str:
+        from app.storage import UploadNotFound
+
+        data = b"".join([chunk async for chunk in body])
+        if upload_id not in self.uploads:
+            raise UploadNotFound(upload_id)
+        self.uploads[upload_id][1][part_number] = data
+        return f'"etag-{part_number}"'
+
+    async def open_stream(self, key, *, head=False, range_header=None, if_range=None):
+        from app.storage import ObjectStream
+
+        data = self.objects.get(key)
+        if data is None:
+            return None
+        status, headers = 200, {"accept-ranges": "bytes"}
+        if range_header:  # only "bytes=a-b" / "bytes=a-", enough for the tests
+            start, _, end = range_header.removeprefix("bytes=").partition("-")
+            start, end = int(start), int(end) if end else len(data) - 1
+            headers["content-range"] = f"bytes {start}-{end}/{len(data)}"
+            data, status = data[start : end + 1], 206
+        headers["content-length"] = str(len(data))
+        self.open_streams += 1
+
+        async def body():
+            for i in range(0, len(data), 4):
+                yield data[i : i + 4]
+
+        async def aclose():
+            self.open_streams -= 1
+
+        return ObjectStream(status, headers, body(), aclose)
+
+
+@pytest.fixture(autouse=True)
+def fake_storage(monkeypatch) -> FakeStorage:
+    import app.storage as storage_module
+
+    fake = FakeStorage()
+    monkeypatch.setattr(storage_module, "get_storage", lambda: fake)
+    return fake
 
 
 @pytest_asyncio.fixture

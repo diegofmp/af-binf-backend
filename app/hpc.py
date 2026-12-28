@@ -18,6 +18,10 @@ _STATUS_SCRIPT_SETTING = {
     JobVersion.AF2: "hpc_status_script_af2",
     JobVersion.AF3: "hpc_status_script_af3",
 }
+_EXPORT_SCRIPT_SETTING = {
+    JobVersion.AF2: "hpc_export_script_af2",
+    JobVersion.AF3: "hpc_export_script_af3",
+}
 
 
 class HPCUnavailableError(Exception):
@@ -36,6 +40,10 @@ class StatusScriptError(RuntimeError):
     """
 
 
+class ExportScriptError(RuntimeError):
+    """The results export script ran and exited non-zero."""
+
+
 def dispatch_script_for(version: JobVersion) -> str:
     settings = get_settings()
     return getattr(settings, _DISPATCH_SCRIPT_SETTING[version])
@@ -44,6 +52,11 @@ def dispatch_script_for(version: JobVersion) -> str:
 def status_script_for(version: JobVersion) -> str:
     settings = get_settings()
     return getattr(settings, _STATUS_SCRIPT_SETTING[version])
+
+
+def export_script_for(version: JobVersion) -> str:
+    settings = get_settings()
+    return getattr(settings, _EXPORT_SCRIPT_SETTING[version])
 
 
 def _fake_dispatch(job: Job) -> str:
@@ -157,6 +170,39 @@ class HPCConnection:
             )
 
         logger.info("hpc.dispatch.ok", job_id=str(job.id), script_path=script_path)
+        return out.strip()
+
+    def export_results(self, job: Job) -> str:
+        """Run the HPC-side export script for `job`: `bash <script> <job_id>`.
+
+        The script must only start the export (e.g. sbatch a transfer job)
+        and return: the upload can take hours, far beyond the command
+        timeout. The transfer then sends the archive in parts to
+        POST/PUT /api/hpc/jobs/{id}/results/uploads/... (the HPC can't reach
+        the bucket itself), or reports .../results/failed.
+
+        Returns the script's stdout (stripped). Raises:
+          - HPCUnavailableError: nothing was sent; safe to retry.
+          - ExportScriptError: the script ran and exited non-zero.
+          - anything else: it may or may not have run.
+
+        With HPC_DISPATCH_MODE=fake, nothing is contacted (the dispatcher
+        uploads a dummy archive itself, see app.results.stage_fake).
+        """
+        if get_settings().hpc_dispatch_mode == "fake":
+            logger.warning("hpc.export.fake", job_id=str(job.id))
+            return f"FAKE export (HPC_DISPATCH_MODE=fake), job {job.id}"
+
+        script_path = export_script_for(job.version)
+        command = f"bash {shlex.quote(script_path)} {shlex.quote(str(job.id))}"
+        exit_code, out, err = self._exec(command)
+
+        if exit_code != 0:
+            raise ExportScriptError(
+                f"export failed (exit {exit_code}): {err.strip() or out.strip()}"
+            )
+
+        logger.info("hpc.export.ok", job_id=str(job.id), script_path=script_path)
         return out.strip()
 
     def get_status(self, version: JobVersion, job_ids: list[str]) -> list[dict]:

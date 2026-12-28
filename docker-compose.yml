@@ -31,6 +31,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://af_binf:af_binf@postgres:5432/af_binf
       REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://seaweedfs:8333
     ports:
       - "8000:8000"
     extra_hosts:
@@ -55,6 +56,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://af_binf:af_binf@postgres:5432/af_binf
       REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://seaweedfs:8333
     volumes:
       - .:/app
     depends_on:
@@ -66,5 +68,19 @@ services:
     stop_grace_period: 90s
     command: python -m app.dispatcher
 
+  # Local S3 for results staging (see docs/results-staging.md). Only the api
+  # and dispatcher talk to it (seaweedfs:8333); the port is published just for
+  # running the API outside Docker. No S3 identities configured, so it accepts
+  # any credentials: local use only. In fake mode the dispatcher creates the
+  # bucket on first use.
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    command: server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=1024
+    ports:
+      - "8333:8333"
+    volumes:
+      - seaweedfs_data:/data
+
 volumes:
   postgres_data:
+  seaweedfs_data:

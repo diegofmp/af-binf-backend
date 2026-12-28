@@ -113,6 +113,55 @@ class Settings(BaseSettings):
     # get_status.ini, or the script refuses the whole call.
     hpc_status_max_ids_per_call: int = Field(default=500, ge=1)
 
+    # Results staging (see app.results and docs/results-staging.md). The HPC
+    # keeps every job's output; on request it uploads one archive, through
+    # this API, to an S3 bucket (SeaweedFS) that only the backend can reach.
+    # It stays there for `results_staging_ttl_hours`, and users download it
+    # through this API too. Leave S3_ENDPOINT_URL unset to turn the feature
+    # off: the results endpoints then answer 503 and the dispatcher never
+    # asks the HPC for an export.
+    s3_endpoint_url: str | None = None
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    # One bucket per environment, `<env>-af-results`; archives go under
+    # AF2/ and AF3/ in it (app.results.object_key).
+    s3_results_bucket: str = "af-results"
+
+    # Run over SSH as `<script> <job_id>`. One per pipeline version, like the
+    # dispatch scripts. It must return quickly (it hands the upload to a
+    # SLURM job); the upload then goes to POST /api/hpc/jobs/{id}/results/*.
+    hpc_export_script_af2: str = "/opt/af-binf/export_results_af2.sh"
+    hpc_export_script_af3: str = "/opt/af-binf/export_results_af3.sh"
+
+    # How long a staged archive stays downloadable before the dispatcher
+    # deletes it. The user can request it again afterwards.
+    results_staging_ttl_hours: float = Field(default=48.0, gt=0)
+    # Base URL of this API as users' browsers reach it, for download links.
+    # Defaults to BACKEND_PUBLIC_BASE_URL.
+    results_download_base_url: str | None = None
+    # Lifetime of one download link (capped at the time left before the
+    # archive expires). The frontend asks for a fresh one per click; a
+    # download that has started isn't cut off when the link expires.
+    results_download_url_ttl_seconds: int = Field(default=900, ge=60, le=7 * 24 * 3600)
+    # Most downloads one API process streams at once; beyond that, 503. Each
+    # holds a connection to S3 for as long as the user's download runs.
+    # 0 disables the limit.
+    results_max_concurrent_downloads: int = Field(default=20, ge=0)
+    # Largest upload part the HPC may send in one request. Whatever sits in
+    # front (Traefik) must let a request this size through within its read
+    # timeout; see docs/results-staging.md.
+    results_upload_max_part_bytes: int = Field(default=512 * 1024 * 1024, ge=5 * 1024 * 1024)
+    # An export the HPC hasn't reported back on after this long is failed.
+    # Large outputs can take hours to upload.
+    results_export_timeout_hours: float = Field(default=24.0, gt=0)
+    # Most archives one user can have requested, uploading or staged at once,
+    # since outputs can be huge. 0 disables the limit.
+    results_max_staged_per_user: int = Field(default=2, ge=0)
+    # How often the dispatcher deletes expired archives and fails exports
+    # that timed out. No HPC call involved.
+    results_sweep_interval_seconds: float = Field(default=60.0, gt=0)
+
     # Per-user submission quota: at most `job_quota_max_submissions` jobs
     # (any status but failed) in any rolling `job_quota_window_hours` window.
     # Failed jobs don't count. 0 disables the limit.
@@ -124,6 +173,14 @@ class Settings(BaseSettings):
         if self.hpc_dispatch_mode == "fake" and self.app_env == "production":
             raise ValueError("HPC_DISPATCH_MODE=fake is not allowed with APP_ENV=production")
         return self
+
+    @property
+    def results_enabled(self) -> bool:
+        return bool(self.s3_endpoint_url)
+
+    @property
+    def results_download_base(self) -> str:
+        return (self.results_download_base_url or self.backend_public_base_url).rstrip("/")
 
     @property
     def oidc_scopes_list(self) -> list[str]:

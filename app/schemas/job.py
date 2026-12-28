@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.job import JobStatus, JobVersion
+from app.models.job import JobStatus, JobVersion, ResultsStatus
 from app.schemas.af2 import AF2Input
 from app.schemas.af3 import AF3Input
 
@@ -36,6 +36,78 @@ class JobCreate(BaseModel):
         return AF3Input.model_validate(self.input)
 
 
+class JobResults(BaseModel):
+    """Where the job's results archive is (see app.results). `expires_at` and
+    `size_bytes` are set while `ready`; `error` while `failed`.
+    """
+
+    status: ResultsStatus
+    requested_at: datetime | None
+    ready_at: datetime | None
+    expires_at: datetime | None
+    size_bytes: int | None
+    error: str | None
+
+
+class JobResultsDownload(BaseModel):
+    """Response for GET /jobs/{id}/results/download. `url` downloads the
+    archive through this API with no other credentials until
+    `url_expires_at` (ask again for a fresh one after that); a download
+    that has started isn't cut off when it expires.
+    """
+
+    url: str
+    url_expires_at: datetime
+    filename: str
+    size_bytes: int | None
+
+
+# S3 multipart limits: at most 10,000 parts per upload.
+MAX_UPLOAD_PARTS = 10_000
+
+
+class ResultsUploadStart(BaseModel):
+    """Body of POST /hpc/jobs/{id}/results/uploads: the HPC starts sending
+    the job's results archive. It will be stored as
+    `AF<version>/<job_id>/<filename>`.
+    """
+
+    # A bare file name (no path); its extension is kept in the download name.
+    filename: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+
+
+class ResultsUploadStarted(BaseModel):
+    """Every part but the last must be between 5 MiB (an S3 rule) and
+    `max_part_bytes`; at most `max_parts` parts.
+    """
+
+    upload_id: str
+    max_part_bytes: int
+    max_parts: int = MAX_UPLOAD_PARTS
+
+
+class ResultsUploadPartStored(BaseModel):
+    part_number: int
+    size_bytes: int
+
+
+class ResultsUploadComplete(BaseModel):
+    """Body of POST /hpc/jobs/{id}/results/uploads/{upload_id}/complete:
+    how many parts were sent (numbered 1..part_count). Checked against what
+    actually arrived, so a lost part can't go unnoticed.
+    """
+
+    part_count: int = Field(..., ge=1, le=MAX_UPLOAD_PARTS)
+
+
+class ResultsFailedCallback(BaseModel):
+    """Body of POST /hpc/jobs/{id}/results/failed. `error` is shown to the
+    user. Aborts the upload in progress, if any.
+    """
+
+    error: str = Field(..., min_length=1, max_length=4000)
+
+
 class JobRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -56,6 +128,8 @@ class JobRead(BaseModel):
     # (1 = next). An estimate, see app.dispatch_queue.queue_position. Null in
     # any other status.
     queue_position: int | None = None
+    # Results staging; only ever leaves `none` once the job is completed.
+    results: JobResults
 
 
 class JobCreateResponse(JobRead):
@@ -88,6 +162,9 @@ class JobListItem(BaseModel):
     id: uuid.UUID
     sample_id: str | None
     status: JobStatus
+    # Where the job's results archive is (see JobResults.status), e.g. to
+    # show a "ready to download" badge. Details are on GET /jobs/{id}.
+    results_status: ResultsStatus
     created_at: datetime
     updated_at: datetime
 
