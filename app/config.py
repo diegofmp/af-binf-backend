@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Literal
 
@@ -121,11 +122,15 @@ class Settings(BaseSettings):
     # off: the results endpoints then answer 503 and the dispatcher never
     # asks the HPC for an export.
     s3_endpoint_url: str | None = None
+    # PEM file of the CA that signed the S3 endpoint's certificate, for an
+    # endpoint behind a private CA (e.g. the SeaweedFS VIP). Only this CA is
+    # trusted for S3 then. Unset: the system's public CAs.
+    s3_ca_bundle: str | None = None
     s3_region: str = "us-east-1"
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
     # One bucket per environment, `<env>-af-results`; archives go under
-    # AF2/ and AF3/ in it (app.results.object_key).
+    # af2/ and af3/ in it (app.results.object_key).
     s3_results_bucket: str = "af-results"
 
     # Run over SSH as `<script> <job_id>`. One per pipeline version, like the
@@ -172,6 +177,13 @@ class Settings(BaseSettings):
     def _no_fake_dispatch_in_production(self) -> "Settings":
         if self.hpc_dispatch_mode == "fake" and self.app_env == "production":
             raise ValueError("HPC_DISPATCH_MODE=fake is not allowed with APP_ENV=production")
+        return self
+
+    @model_validator(mode="after")
+    def _s3_ca_bundle_exists(self) -> "Settings":
+        # Fail at startup, not on the first download (e.g. a missing mount).
+        if self.s3_ca_bundle and not os.path.isfile(self.s3_ca_bundle):
+            raise ValueError(f"S3_CA_BUNDLE {self.s3_ca_bundle!r} is not a file")
         return self
 
     @property

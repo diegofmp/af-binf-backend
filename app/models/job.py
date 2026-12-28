@@ -151,7 +151,7 @@ class Job(Base):
     results_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    # Key in S3_RESULTS_BUCKET, always `AF<version>/<job_id>/<filename>`.
+    # Key in S3_RESULTS_BUCKET, always `<version>/<job_id>/<filename>` (version: af2, af3).
     results_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     # Read from S3 (HEAD), not taken from the HPC's word.
     results_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

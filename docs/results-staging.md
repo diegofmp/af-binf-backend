@@ -135,7 +135,7 @@ protects cookie-authenticated requests, and these carry no cookie.
   10,000-part limit, an archive can be up to 625 GiB; use bigger parts beyond
   that.
 - `filename` must be a bare file name (`[A-Za-z0-9][A-Za-z0-9._-]*`, up to 200
-  characters). The archive is stored as `AF<version>/<job_id>/<filename>`, and
+  characters). The archive is stored as `<version>/<job_id>/<filename>` (`af2`/`af3`), and
   its extension is kept in the user's download name.
 - 409 if no export is pending for the job, or for an upload that isn't the
   current one (aborted, replaced, or timed out).
@@ -237,7 +237,7 @@ can't, submit the transfer job to a partition whose nodes can.
 - **SeaweedFS**: one private bucket per environment, `<env>-af-results`
   (`S3_RESULTS_BUCKET`, e.g. `dev-af-results`). Create it once: the backend
   never creates it, except in fake mode. Archives go under a folder per
-  pipeline version, `AF2/<job_id>/<filename>` and `AF3/<job_id>/<filename>`
+  pipeline version, `af2/<job_id>/<filename>` and `af3/<job_id>/<filename>`
   (`object_key` in app/results.py). Give each environment's backend its own
   identity, with `Read`, `Write` and `List` on its bucket only. The S3 config
   (`-s3.config=/etc/s3.json`) looks like this:
@@ -252,21 +252,32 @@ can't, submit the transfer job to a partition whose nodes can.
 
   Configure identities even though the bucket is internal. Without any,
   SeaweedFS accepts every request from anything that can reach it.
-- **Backstop expiry**, a bit longer than `RESULTS_STAGING_TTL_HOURS`, for
-  anything the sweep misses. A TTL on the bucket's path does this, e.g. in
-  `weed shell`: `fs.configure -locationPrefix=/buckets/dev-af-results/ -ttl=3d
-  -apply`. Verify this against your SeaweedFS version.
-- **Size the volume** for (users × `RESULTS_MAX_STAGED_PER_USER` × typical
-  archive size), and lower the TTL if it's tight.
+- **TLS with a private CA.** The cluster's SeaweedFS VIP
+  (`https://10.46.60.30:8333`) has a certificate from a private CA. Mount
+  that CA's PEM file into the API and dispatcher pods and point
+  `S3_CA_BUNDLE` at it. Without it, every S3 call fails certificate
+  verification. A missing file stops the app at startup.
+- **Cleanup is the app's job.** The buckets (`stage-af-results`,
+  `binf-af-results`, created by ansible-rdm-cluster) have no lifecycle rules
+  and no versioning. The dispatcher's sweep deletes expired archives and
+  aborts unfinished uploads, and nothing else does.
+- **Quotas**: `stage-af-results` 100 GiB, `binf-af-results` 1 TiB. A bucket
+  over its quota turns read-only (checked every minute): uploads fail (502 to
+  the HPC, which then reports the export `failed`), while downloads and the
+  sweep's deletes keep working. Keep (users × `RESULTS_MAX_STAGED_PER_USER` ×
+  typical archive size) under it, and lower `RESULTS_STAGING_TTL_HOURS` if
+  it's tight. Bucket size: `SeaweedFS_s3_bucket_size_bytes` on the S3
+  gateways' metrics port (9327).
 
 ## Configuration
 
 | Setting | Default | |
 |---|---|---|
 | `S3_ENDPOINT_URL` | unset | Internal S3 endpoint. Unset turns the feature off (endpoints 503, dispatcher skips exports) |
+| `S3_CA_BUNDLE` | unset | PEM file of the CA behind the S3 endpoint's certificate (private CA); unset = system CAs |
 | `S3_REGION` | `us-east-1` | Anything works for SeaweedFS, but it's part of the signature |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | unset | The backend identity |
-| `S3_RESULTS_BUCKET` | `af-results` | `<env>-af-results`, e.g. `dev-af-results`; archives go under `AF2/` and `AF3/` |
+| `S3_RESULTS_BUCKET` | `af-results` | `<env>-af-results`, e.g. `dev-af-results`; archives go under `af2/` and `af3/` |
 | `HPC_EXPORT_SCRIPT_AF2`, `_AF3` | `/opt/af-binf/export_results_af{2,3}.sh` | |
 | `RESULTS_STAGING_TTL_HOURS` | 48 | How long an archive stays downloadable |
 | `RESULTS_DOWNLOAD_BASE_URL` | `BACKEND_PUBLIC_BASE_URL` | This API as users' browsers reach it, for download links |

@@ -16,6 +16,7 @@ block: call them off the event loop, e.g. via `asyncio.to_thread`.
 Tests replace `get_storage` with an in-memory fake (tests/conftest.py).
 """
 
+import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -63,14 +64,21 @@ class ResultsStorage:
     def __init__(self) -> None:
         settings = get_settings()
         self.bucket = settings.s3_results_bucket
+        ca_bundle = settings.s3_ca_bundle
         self._client = boto3.client(
             "s3",
             endpoint_url=settings.s3_endpoint_url,
             region_name=settings.s3_region,
             aws_access_key_id=settings.s3_access_key_id,
             aws_secret_access_key=settings.s3_secret_access_key,
+            # A private CA's PEM file, or True for the system's CAs.
+            verify=ca_bundle or True,
             # SeaweedFS serves buckets path-style (http://host/bucket/key).
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        # The same trust for the streaming calls (httpx), built once.
+        self._tls: ssl.SSLContext | bool = (
+            ssl.create_default_context(cafile=ca_bundle) if ca_bundle else True
         )
 
     def _presign(self, operation: str, key: str, **params) -> str:
@@ -164,7 +172,7 @@ class ResultsStorage:
         Raises UploadNotFound, or StorageError if S3 refused the part.
         """
         url = self._presign("upload_part", key, UploadId=upload_id, PartNumber=part_number)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0), verify=self._tls) as client:
             try:
                 # An explicit Content-Length makes httpx send the stream as is,
                 # not chunked; S3 needs the length up front.
@@ -198,7 +206,7 @@ class ResultsStorage:
                 headers["If-Range"] = if_range
         # A slow client pauses the read (backpressure), so the read timeout is
         # generous: it's the longest gap between two chunks.
-        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), verify=self._tls)
         try:
             response = await client.send(client.build_request(method, url, headers=headers),
                                          stream=True)

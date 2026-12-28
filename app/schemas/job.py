@@ -69,7 +69,7 @@ MAX_UPLOAD_PARTS = 10_000
 class ResultsUploadStart(BaseModel):
     """Body of POST /hpc/jobs/{id}/results/uploads: the HPC starts sending
     the job's results archive. It will be stored as
-    `AF<version>/<job_id>/<filename>`.
+    `<version>/<job_id>/<filename>` (version: af2, af3).
     """
 
     # A bare file name (no path); its extension is kept in the download name.

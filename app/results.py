@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app import storage
 from app.config import get_settings
 from app.logging import get_logger
-from app.models.job import Job, JobVersion, ResultsStatus
+from app.models.job import Job, ResultsStatus
 
 logger = get_logger(__name__)
 
@@ -66,13 +66,12 @@ def aware(value: datetime | None) -> datetime | None:
     return value
 
 
-# Top-level folder per pipeline version in the bucket (`<env>-af-results/AF2/...`).
-_VERSION_PREFIX = {JobVersion.AF2: "AF2", JobVersion.AF3: "AF3"}
-
-
 def object_key(job: Job, filename: str) -> str:
-    """Where a job's archive lives in the bucket: `AF<version>/<job_id>/<filename>`."""
-    return f"{_VERSION_PREFIX[job.version]}/{job.id}/{filename}"
+    """Where a job's archive lives in the bucket: `<version>/<job_id>/<filename>`,
+    e.g. `af2/<job_id>/results.tar`. A folder per pipeline version, as the
+    `<env>-af-results` buckets are laid out (ansible-rdm-cluster, seaweedfs).
+    """
+    return f"{job.version.value}/{job.id}/{filename}"
 
 
 def _download_serializer() -> URLSafeSerializer:

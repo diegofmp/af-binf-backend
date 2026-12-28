@@ -196,9 +196,9 @@ async def test_upload_in_parts_stages_archive(client, test_user, db_session, fak
     assert body["status"] == "ready"
     assert body["size_bytes"] == 11
     assert _close_to(body["expires_at"], datetime.now(UTC) + timedelta(hours=48))
-    assert fake_storage.objects[f"AF2/{job.id}/results.tar"] == b"hello world"
+    assert fake_storage.objects[f"af2/{job.id}/results.tar"] == b"hello world"
     job = await _reload(job)
-    assert job.results_object_key == f"AF2/{job.id}/results.tar"
+    assert job.results_object_key == f"af2/{job.id}/results.tar"
     assert job.results_upload_id is None
 
     # A retried complete (lost response) is fine.
@@ -232,7 +232,7 @@ async def test_new_upload_replaces_the_one_in_progress(
     assert (await _put_part(client, job, new, 1, b"x")).status_code == 200
     assert (await _complete(client, job, old, 1)).status_code == 409
     assert (await _complete(client, job, new, 1)).status_code == 200
-    assert (await _reload(job)).results_object_key == f"AF2/{job.id}/results.tar.gz"
+    assert (await _reload(job)).results_object_key == f"af2/{job.id}/results.tar.gz"
 
 
 async def test_upload_may_start_after_export_looked_failed(client, test_user, db_session):
@@ -318,7 +318,7 @@ async def test_failed_callback_aborts_upload(client, test_user, db_session, fake
 
 async def _ready_job(db, user, fake_storage, *, expires_in=timedelta(hours=48), **fields):
     job = await _job(db, user, results_status=ResultsStatus.READY, **fields)
-    key = f"AF2/{job.id}/results.tar.gz"
+    key = f"af2/{job.id}/results.tar.gz"
     fake_storage.objects[key] = b"0123456789"
     job.results_object_key = key
     job.results_ready_at = datetime.now(UTC)
@@ -548,7 +548,7 @@ async def test_export_next_in_fake_mode_stages_dummy_archive(
 
     job = await _reload(job)
     assert job.results_status == ResultsStatus.READY
-    assert job.results_object_key == f"AF2/{job.id}/results.tar.gz"
+    assert job.results_object_key == f"af2/{job.id}/results.tar.gz"
     assert fake_storage.objects[job.results_object_key][:2] == b"\x1f\x8b"  # gzip
 
 
@@ -571,7 +571,7 @@ async def test_sweep_deletes_expired_archives(test_user, db_session, fake_storag
 
     assert await sweep(AsyncSessionLocal) == (1, 0)
 
-    assert fake_storage.deleted == [f"AF2/{expired.id}/results.tar.gz"]
+    assert fake_storage.deleted == [f"af2/{expired.id}/results.tar.gz"]
     expired = await _reload(expired)
     assert expired.results_status == ResultsStatus.NONE
     assert expired.results_object_key is None
@@ -650,9 +650,9 @@ async def test_sweep_aborts_upload_of_timed_out_export(test_user, db_session, fa
         results_status=ResultsStatus.EXPORTING,
         results_export_started_at=datetime.now(UTC) - timedelta(hours=25),
     )
-    upload_id = fake_storage.create_upload(f"AF2/{job.id}/results.tar")
+    upload_id = fake_storage.create_upload(f"af2/{job.id}/results.tar")
     job.results_upload_id = upload_id
-    job.results_upload_key = f"AF2/{job.id}/results.tar"
+    job.results_upload_key = f"af2/{job.id}/results.tar"
     await db_session.commit()
 
     assert await sweep(AsyncSessionLocal) == (0, 1)
@@ -667,7 +667,7 @@ async def test_download_link_is_bound_to_its_archive(
     job = await _ready_job(db_session, test_user, fake_storage)
     url = (await _link(authed_client, job))["url"]
     # Staged again since, under another name.
-    job.results_object_key = f"AF2/{job.id}/other.tar"
+    job.results_object_key = f"af2/{job.id}/other.tar"
     fake_storage.objects[job.results_object_key] = b"x"
     await db_session.commit()
 
@@ -681,8 +681,8 @@ async def test_archive_key_is_under_its_version_folder(test_user, db_session):
     af3 = await _job(db_session, test_user)
     af3.version = JobVersion.AF3
 
-    assert object_key(af2, "results.tar") == f"AF2/{af2.id}/results.tar"
-    assert object_key(af3, "results.tar") == f"AF3/{af3.id}/results.tar"
+    assert object_key(af2, "results.tar") == f"af2/{af2.id}/results.tar"
+    assert object_key(af3, "results.tar") == f"af3/{af3.id}/results.tar"
 
 
 async def test_part_refused_by_storage_is_a_bad_gateway(
@@ -712,3 +712,65 @@ async def test_jobs_list_shows_results_status(authed_client, test_user, db_sessi
 
     by_id = {item["id"]: item["results_status"] for item in items}
     assert by_id == {str(ready.id): "ready", str(exporting.id): "exporting"}
+
+
+# --- S3 behind a private CA ---
+
+
+def _write_ca_pem(path) -> str:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-private-ca")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return str(path)
+
+
+def test_storage_trusts_the_configured_ca(tmp_path, monkeypatch):
+    import ssl
+
+    from app.storage import ResultsStorage
+
+    ca = _write_ca_pem(tmp_path / "ca.crt")
+    monkeypatch.setattr(get_settings(), "s3_ca_bundle", ca)
+
+    storage = ResultsStorage()
+
+    assert storage._client._endpoint.http_session._verify == ca  # boto3
+    assert isinstance(storage._tls, ssl.SSLContext)  # httpx streaming
+    assert [c["subject"] for c in storage._tls.get_ca_certs()] == [
+        ((("commonName", "test-private-ca"),),)
+    ]
+
+
+def test_storage_uses_system_cas_by_default():
+    from app.storage import ResultsStorage
+
+    storage = ResultsStorage()
+
+    assert storage._client._endpoint.http_session._verify is True
+    assert storage._tls is True
+
+
+def test_missing_ca_bundle_fails_at_startup():
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    with pytest.raises(ValidationError, match="S3_CA_BUNDLE"):
+        Settings(s3_ca_bundle="/does/not/exist.pem")
