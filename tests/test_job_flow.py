@@ -274,6 +274,75 @@ async def test_list_jobs_paginates(authed_client):
     assert len(body["items"]) == 1
 
 
+async def _add_job(db_session, user_id, sample_id, job_id=None):
+    job = Job(
+        id=job_id or uuid.uuid4(),
+        user_id=user_id,
+        version=JobVersion.AF2,
+        name="job",
+        sample_id=sample_id,
+        status=JobStatus.COMPLETED,
+        input_payload=VALID_AF2_INPUT,
+    )
+    db_session.add(job)
+    await db_session.commit()
+    return job
+
+
+async def _current_user_id(authed_client, db_session):
+    resp = await authed_client.post(
+        "/jobs", json={"version": "af2", "name": "seed", "input": VALID_AF2_INPUT}
+    )
+    job = await db_session.get(Job, uuid.UUID(resp.json()["id"]))
+    user_id = job.user_id
+    await db_session.delete(job)
+    await db_session.commit()
+    return user_id
+
+
+async def test_list_jobs_search_by_sample_id(authed_client, db_session):
+    user_id = await _current_user_id(authed_client, db_session)
+    for sample_id in ("Kinase_A", "kinase_B", "100%", "other", None):
+        await _add_job(db_session, user_id, sample_id)
+    other_user = User(sso_subject="sub-other", email="other@example.com", display_name="Other")
+    db_session.add(other_user)
+    await db_session.commit()
+    await _add_job(db_session, other_user.id, "kinase_not_mine")
+
+    async def search(q, **params):
+        resp = await authed_client.get("/jobs", params={"q": q, **params})
+        assert resp.status_code == 200
+        body = resp.json()
+        return body["total"], {item["sample_id"] for item in body["items"]}
+
+    assert await search("KINASE") == (2, {"Kinase_A", "kinase_B"})
+    assert await search("  kinase_a ") == (1, {"Kinase_A"})
+    # LIKE wildcards are matched literally.
+    assert await search("%") == (1, {"100%"})
+    assert await search("-") == (0, set())
+    assert await search("no such sample") == (0, set())
+    assert (await search("   "))[0] == 5
+
+    # `total` counts the matches, not just the ones on this page.
+    total, page = await search("kinase", page=2, page_size=1)
+    assert total == 2
+    assert len(page) == 1
+
+
+async def test_list_jobs_search_by_internal_id(authed_client, db_session):
+    user_id = await _current_user_id(authed_client, db_session)
+    job = await _add_job(
+        db_session, user_id, "wanted", uuid.UUID("abcdef12-3456-4789-8abc-def012345678")
+    )
+    await _add_job(
+        db_session, user_id, "unwanted", uuid.UUID("11111111-1111-4111-8111-111111111111")
+    )
+
+    for q in (str(job.id), str(job.id).upper(), job.id.hex, "ef12-3456"):
+        resp = await authed_client.get("/jobs", params={"q": q})
+        assert [item["id"] for item in resp.json()["items"]] == [str(job.id)]
+
+
 async def test_input_json_pull_rejects_wrong_key(authed_client, client):
     create_resp = await authed_client.post(
         "/jobs",

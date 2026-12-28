@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import results, storage
@@ -208,20 +208,38 @@ async def create_job(
     )
 
 
+def _matches_search(term: str) -> ColumnElement[bool]:
+    """Case-insensitive "contains" match on a job's sample ID or internal ID."""
+    matches = [Job.sample_id.icontains(term, autoescape=True)]
+    # Compared without hyphens: Postgres renders a UUID with them, SQLite
+    # stores it without. The term may be all hyphens, which would match any ID.
+    if id_term := term.replace("-", ""):
+        job_id = func.replace(cast(Job.id, String), "-", "")
+        matches.append(job_id.icontains(id_term, autoescape=True))
+    return or_(*matches)
+
+
 @router.get("", response_model=JobListResponse)
 async def list_jobs(
+    q: str | None = Query(default=None, max_length=255),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JobListResponse:
-    """List the current user's jobs, newest first - backs the "my submissions" view."""
-    total = await db.scalar(
-        select(func.count()).select_from(Job).where(Job.user_id == current_user.id)
-    )
+    """List the current user's jobs, newest first - backs the "my submissions" view.
+
+    `q` narrows the list (and `total`) to jobs whose sample ID or internal ID
+    contains it; blank means no filter.
+    """
+    conditions = [Job.user_id == current_user.id]
+    if q and (term := q.strip()):
+        conditions.append(_matches_search(term))
+
+    total = await db.scalar(select(func.count()).select_from(Job).where(*conditions))
     result = await db.execute(
         select(Job)
-        .where(Job.user_id == current_user.id)
+        .where(*conditions)
         .order_by(Job.created_at.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
