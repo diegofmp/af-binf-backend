@@ -68,11 +68,12 @@ MAX_UPLOAD_PARTS = 10_000
 
 class ResultsUploadStart(BaseModel):
     """Body of POST /hpc/jobs/{id}/results/uploads: the HPC starts sending
-    the job's results archive. It will be stored as
-    `<version>/<job_id>/<filename>` (version: af2, af3).
+    the job's results archive. It will be stored as `<version>/<job_id><ext>`
+    (version: af2, af3), with the extension of `filename`.
     """
 
-    # A bare file name (no path); its extension is kept in the download name.
+    # A bare file name (no path). Only its extension is used: in the bucket key
+    # and in the download name.
     filename: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 
 

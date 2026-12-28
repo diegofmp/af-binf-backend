@@ -135,8 +135,9 @@ protects cookie-authenticated requests, and these carry no cookie.
   10,000-part limit, an archive can be up to 625 GiB; use bigger parts beyond
   that.
 - `filename` must be a bare file name (`[A-Za-z0-9][A-Za-z0-9._-]*`, up to 200
-  characters). The archive is stored as `<version>/<job_id>/<filename>` (`af2`/`af3`), and
-  its extension is kept in the user's download name.
+  characters). Only its extension is used: the archive is stored as
+  `<version>/<job_id><ext>` (e.g. `af2/<job_id>.tar.gz` for `results.tar.gz`), and
+  the user's download is named `<sample_id>_<first 8 of job_id><ext>`.
 - 409 if no export is pending for the job, or for an upload that isn't the
   current one (aborted, replaced, or timed out).
 - An upload may also start from `failed`, because an export that looked failed
@@ -237,7 +238,7 @@ can't, submit the transfer job to a partition whose nodes can.
 - **SeaweedFS**: one private bucket per environment, `<env>-af-results`
   (`S3_RESULTS_BUCKET`, e.g. `dev-af-results`). Create it once: the backend
   never creates it, except in fake mode. Archives go under a folder per
-  pipeline version, `af2/<job_id>/<filename>` and `af3/<job_id>/<filename>`
+  pipeline version, `af2/<job_id><ext>` and `af3/<job_id><ext>`
   (`object_key` in app/results.py). Give each environment's backend its own
   identity, with `Read`, `Write` and `List` on its bucket only. The S3 config
   (`-s3.config=/etc/s3.json`) looks like this:

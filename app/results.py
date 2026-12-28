@@ -66,12 +66,21 @@ def aware(value: datetime | None) -> datetime | None:
     return value
 
 
-def object_key(job: Job, filename: str) -> str:
-    """Where a job's archive lives in the bucket: `<version>/<job_id>/<filename>`,
-    e.g. `af2/<job_id>/results.tar`. A folder per pipeline version, as the
-    `<env>-af-results` buckets are laid out (ansible-rdm-cluster, seaweedfs).
+def archive_extension(filename: str) -> str:
+    """Everything from the first dot: `.tar.gz` for `results.tar.gz`, `.tar`
+    for `results.tar`, "" for a name without one.
     """
-    return f"{job.version.value}/{job.id}/{filename}"
+    return filename[filename.index(".") :] if "." in filename else ""
+
+
+def object_key(job: Job, filename: str) -> str:
+    """Where a job's archive lives in the bucket: `<version>/<job_id><ext>`,
+    e.g. `af2/<job_id>.tar.gz` for an upload named `results.tar.gz`. Only the
+    extension of the uploader's file name is kept. A folder per pipeline
+    version, as the `<env>-af-results` buckets are laid out
+    (ansible-rdm-cluster, seaweedfs).
+    """
+    return f"{job.version.value}/{job.id}{archive_extension(filename)}"
 
 
 def _download_serializer() -> URLSafeSerializer:
@@ -112,8 +121,8 @@ def download_filename(job: Job) -> str:
     """Name the browser saves the archive under: sample id (or job name) plus
     a short job id, keeping the archive's own extension (.tar, .tar.gz, ...).
     """
-    stored = (job.results_object_key or "").rsplit("/", 1)[-1]
-    extension = stored[stored.index(".") :] if "." in stored else ""
+    # The key's last segment is `<job_id><ext>`; a UUID has no dots.
+    extension = archive_extension((job.results_object_key or "").rsplit("/", 1)[-1])
     base = _UNSAFE_FILENAME_CHARS.sub("_", job.sample_id or job.name).strip("._") or "results"
     return f"{base[:100]}_{job.id.hex[:8]}{extension}"
 
