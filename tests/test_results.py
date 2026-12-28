@@ -313,6 +313,65 @@ async def test_failed_callback_aborts_upload(client, test_user, db_session, fake
     assert (await client.post(url, json={"error": "again"}, headers=PULL_KEY)).status_code == 409
 
 
+async def test_failed_callback_with_current_upload_id(
+    client, test_user, db_session, fake_storage
+):
+    job = await _job(db_session, test_user, results_status=ResultsStatus.EXPORTING)
+    upload_id = (await _start(client, job)).json()["upload_id"]
+
+    resp = await client.post(
+        f"/hpc/jobs/{job.id}/results/failed",
+        json={"error": "tar failed", "upload_id": upload_id},
+        headers=PULL_KEY,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "failed"
+    assert fake_storage.aborted == [upload_id]
+
+
+async def test_superseded_transfer_cannot_fail_the_newer_export(
+    client, test_user, db_session, fake_storage
+):
+    # The user requested the results again while the old transfer still ran:
+    # the new upload aborted the old one, whose parts then get 409. Its
+    # failure report must not touch the new export.
+    job = await _job(db_session, test_user, results_status=ResultsStatus.EXPORTING)
+    old = (await _start(client, job)).json()["upload_id"]
+    new = (await _start(client, job)).json()["upload_id"]
+
+    resp = await client.post(
+        f"/hpc/jobs/{job.id}/results/failed",
+        json={"error": "uploading a part failed", "upload_id": old},
+        headers=PULL_KEY,
+    )
+
+    assert resp.status_code == 409
+    assert fake_storage.aborted == [old]
+    reloaded = await _reload(job)
+    assert reloaded.results_status == ResultsStatus.EXPORTING
+    assert reloaded.results_upload_id == new
+    assert reloaded.results_error is None
+    assert (await _put_part(client, job, new, 1, b"x")).status_code == 200
+    assert (await _complete(client, job, new, 1)).json()["status"] == "ready"
+
+
+async def test_failed_callback_with_upload_id_before_any_upload(
+    client, test_user, db_session
+):
+    # Requested, no upload started: an upload_id can't be the current one.
+    job = await _job(db_session, test_user, results_status=ResultsStatus.REQUESTED)
+
+    resp = await client.post(
+        f"/hpc/jobs/{job.id}/results/failed",
+        json={"error": "x", "upload_id": "stale"},
+        headers=PULL_KEY,
+    )
+
+    assert resp.status_code == 409
+    assert (await _reload(job)).results_status == ResultsStatus.REQUESTED
+
+
 # --- download: GET /jobs/{id}/results/download, then the link ---
 
 

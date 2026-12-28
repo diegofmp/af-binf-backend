@@ -168,11 +168,13 @@ async def results_failed(
     db: AsyncSession = Depends(get_db),
 ) -> JobResults:
     """The export failed; `error` is shown to the user, who can try again.
-    Aborts the upload in progress, if any. 409 if no export is pending.
+    Aborts the upload in progress, if any. 409 if no export is pending, or
+    if `upload_id` is given and isn't the upload in progress (the transfer
+    was superseded by a newer request, which carries on).
     """
     _require_results_enabled()
     try:
-        await results.mark_failed(job, payload.error)
+        await results.mark_failed(job, payload.error, payload.upload_id)
     except results.ResultsStateError as exc:
         raise _conflict(exc) from exc
     await db.commit()

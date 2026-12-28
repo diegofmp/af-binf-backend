@@ -102,10 +102,13 @@ class ResultsUploadComplete(BaseModel):
 
 class ResultsFailedCallback(BaseModel):
     """Body of POST /hpc/jobs/{id}/results/failed. `error` is shown to the
-    user. Aborts the upload in progress, if any.
+    user. Aborts the upload in progress, if any. A transfer that has started
+    an upload sends its `upload_id`, so it can't fail a newer export that
+    replaced it (409 instead).
     """
 
     error: str = Field(..., min_length=1, max_length=4000)
+    upload_id: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
 class JobRead(BaseModel):

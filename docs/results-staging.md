@@ -128,7 +128,7 @@ protects cookie-authenticated requests, and these carry no cookie.
 | `POST /api/hpc/jobs/{id}/results/uploads` | `{"filename": "results.tar"}` | Starts the upload (201): `{upload_id, max_part_bytes, max_parts}`. Aborts any upload already in progress for the job, so only the newest can complete |
 | `PUT /api/hpc/jobs/{id}/results/uploads/{upload_id}/parts/{n}` | raw bytes, with `Content-Length` | Stores part `n` (1–10000), streamed into S3. Re-sending a part replaces it, so a failed part can just be retried |
 | `POST /api/hpc/jobs/{id}/results/uploads/{upload_id}/complete` | `{"part_count": N}` | Assembles the parts and marks the results `ready`. 409 if fewer parts arrived (send them and complete again). Safe to repeat |
-| `POST /api/hpc/jobs/{id}/results/failed` | `{"error": "…"}` | The export failed; `error` is shown to the user. Aborts the upload in progress |
+| `POST /api/hpc/jobs/{id}/results/failed` | `{"error": "…", "upload_id": "…"}` | The export failed; `error` is shown to the user. Aborts the upload in progress. Send `upload_id` once the transfer has one: if a newer request has replaced that upload, the call gets 409 and the newer export carries on (without it, any pending export is failed) |
 
 - Every part but the last must be at least **5 MiB** (an S3 rule) and at most
   `RESULTS_UPLOAD_MAX_PART_BYTES` (default 512 MiB). With 64 MiB parts and the

@@ -221,12 +221,20 @@ async def mark_ready(job: Job, filename: str) -> None:
     logger.info("results.ready", job_id=str(job.id), key=key, size_bytes=size)
 
 
-async def mark_failed(job: Job, error: str) -> None:
+async def mark_failed(job: Job, error: str, upload_id: str | None = None) -> None:
     """Record that the export failed, aborting its upload if there is one.
     The caller commits.
+
+    With `upload_id`, only that upload can fail the export: a transfer that
+    was superseded by a newer request (which aborted its upload) gets
+    ResultsStateError and leaves the newer export alone.
     """
     if job.results_status not in _FAILED_FROM:
         raise ResultsStateError(f"results are {job.results_status.value}, not being exported")
+    if upload_id is not None and (
+        job.results_status != ResultsStatus.EXPORTING or job.results_upload_id != upload_id
+    ):
+        raise ResultsStateError("no such upload in progress for this job")
     await _abort_upload(job)
     job.results_status = ResultsStatus.FAILED
     job.results_error = error

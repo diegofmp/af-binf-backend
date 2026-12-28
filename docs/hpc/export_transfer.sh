@@ -18,14 +18,17 @@ job_id="$1"; out_dir="$2"
 : "${AF_BINF_KEY_FILE:=$HOME/.af-binf/pull_api_key}"
 : "${CHUNK_SIZE:=64M}"        # <= max_part_bytes; must arrive within Traefik's readTimeout
 filename="results.tar"
+upload_id=""
 export base="$AF_BINF_API/api/hpc/jobs/$job_id/results" AF_BINF_KEY_FILE
 
 api() {
   curl -fsS --retry 5 --retry-all-errors -H "Authorization: Bearer $(cat "$AF_BINF_KEY_FILE")" "$@"
 }
 fail() {
-  api -X POST -H 'Content-Type: application/json' \
-    -d "{\"error\": \"$1\"}" "$base/failed" >/dev/null
+  # With the upload_id, a transfer replaced by a newer request can't fail the
+  # newer export (the backend answers 409 instead).
+  local body="{\"error\": \"$1\"${upload_id:+, \"upload_id\": \"$upload_id\"}}"
+  api -X POST -H 'Content-Type: application/json' -d "$body" "$base/failed" >/dev/null
   echo "export failed: $1" >&2
   exit 1
 }
